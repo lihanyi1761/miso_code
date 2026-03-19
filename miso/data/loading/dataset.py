@@ -23,7 +23,9 @@ class DatasetSlide:
         path_to_neighbors: str,
         path_to_gene_list: str | None,
         normalization: str,
-        n_tiles: int = 5000
+        n_tiles: int = 5000,
+        path_to_cluster_soft: str | None = None,
+        path_to_cell_density: str | None = None,
     ):
         self.path_to_feats = Path(path_to_feats)
         self.path_to_counts = Path(path_to_counts)
@@ -31,6 +33,9 @@ class DatasetSlide:
         self.path_to_gene_list = path_to_gene_list
         if path_to_gene_list is not None:
             self.path_to_gene_list = Path(self.path_to_gene_list)
+
+        self.path_to_cluster_soft = Path(path_to_cluster_soft) if path_to_cluster_soft else None
+        self.path_to_cell_density = Path(path_to_cell_density) if path_to_cell_density else None
 
         self.normalization = normalization
 
@@ -45,6 +50,8 @@ class DatasetSlide:
         self.features = []
         self.reads = []
         self.neighbors = []
+        self.cluster_soft = []
+        self.cell_density = []
         list_gene_names = []
         self.barcodes = []
         for slide_id in self.slide_names:
@@ -55,10 +62,14 @@ class DatasetSlide:
                 path_to_neighbors=self.path_to_neighbors,
                 path_to_gene_list=self.path_to_gene_list,
                 normalization=self.normalization,
+                path_to_cluster_soft=self.path_to_cluster_soft,
+                path_to_cell_density=self.path_to_cell_density,
             )
             self.features.append(slide_data["features"])
             self.reads.append(slide_data["reads"])
             self.neighbors.append(slide_data["neighbors"])
+            self.cluster_soft.append(slide_data["cluster_soft"])
+            self.cell_density.append(slide_data["cell_density"])
             list_gene_names.append(slide_data["gene_names"])
             self.barcodes.append(slide_data["barcodes"])
 
@@ -74,6 +85,8 @@ class DatasetSlide:
         self.features = self.features[:, 3:]
         self.neighbors = np.concatenate(self.neighbors, axis=0)
         self.barcodes = np.concatenate(self.barcodes, axis=0)
+        self.cluster_soft = np.concatenate(self.cluster_soft, axis=0)  # (total_spots, C) or (total_spots, 0)
+        self.cell_density = np.concatenate(self.cell_density, axis=0)  # (total_spots, 7) or (total_spots, 1)
 
         self.gene_names = self.get_common_gene_names(list_gene_names, path_to_gene_list)
         self.reads = self.harmonize_reads(self.reads, self.gene_names, list_gene_names)
@@ -92,35 +105,39 @@ class DatasetSlide:
         coords = self.coords[slide_idx, :]
         reads = self.reads[slide_idx, :]
         neighbors = self.neighbors[slide_idx, :]
+        cluster_soft = self.cluster_soft[slide_idx, :]
+        cell_density = self.cell_density[slide_idx, :]
 
         if self.n_tiles is not None:
             n_tiles_slide, n_feats = feats.shape
             _, n_genes = reads.shape
             _, n_neighbors = neighbors.shape
+            n_clusters = cluster_soft.shape[1]
+            n_cell_feats = cell_density.shape[1]
             if self.n_tiles > n_tiles_slide:
-                feats = np.vstack(
-                    (feats, np.zeros((self.n_tiles - n_tiles_slide, n_feats)))
-                )
-                coords = np.vstack(
-                    (coords, np.zeros((self.n_tiles - n_tiles_slide, 3)))
-                )
-                reads = np.vstack(
-                    (reads, np.zeros((self.n_tiles - n_tiles_slide, n_genes)))
-                )
-                neighbors = np.vstack(
-                    (neighbors, np.zeros((self.n_tiles - n_tiles_slide, n_neighbors)))
-                )
+                pad = self.n_tiles - n_tiles_slide
+                feats = np.vstack((feats, np.zeros((pad, n_feats))))
+                coords = np.vstack((coords, np.zeros((pad, 3))))
+                reads = np.vstack((reads, np.zeros((pad, n_genes))))
+                neighbors = np.vstack((neighbors, np.zeros((pad, n_neighbors))))
+                cluster_soft = np.vstack((cluster_soft, np.zeros((pad, n_clusters))))
+                cell_density = np.vstack((cell_density, np.ones((pad, n_cell_feats))))
             elif self.n_tiles < n_tiles_slide:
-                feats = feats[: self.n_tiles, :]  # Later add random choice
+                feats = feats[: self.n_tiles, :]
                 coords = coords[: self.n_tiles, :]
                 reads = reads[: self.n_tiles, :]
                 neighbors = neighbors[:self.n_tiles]
+                cluster_soft = cluster_soft[:self.n_tiles]
+                cell_density = cell_density[:self.n_tiles]
+
         dic = {
-            "features":  torch.Tensor(feats),
-            "coords":  torch.Tensor(coords),
-            "labels":  torch.Tensor(reads),
+            "features": torch.Tensor(feats),
+            "coords": torch.Tensor(coords),
+            "labels": torch.Tensor(reads),
             "slide_id": self.slide_names[idx],
             "neighbors": torch.Tensor(neighbors).long(),
+            "cluster_soft": torch.Tensor(cluster_soft),   # (N, C) or (N, 0)
+            "cell_density": torch.Tensor(cell_density),   # (N, 7) or (N, 1)
         }
 
         return dic
@@ -133,6 +150,8 @@ class DatasetSlide:
         path_to_neighbors: str,
         path_to_gene_list: str | None,
         normalization: str,
+        path_to_cluster_soft: Path | None = None,
+        path_to_cell_density: Path | None = None,
     ) -> dict:
         """Load a slide's data from a processed 10x Visium dataset."""
         neighbors = np.load(
@@ -167,12 +186,36 @@ class DatasetSlide:
         if not np.all(features_barcodes == reads_barcodes):
             raise ValueError("Features' barcodes are not aligned on reads'.")
 
+        n_spots = len(features_barcodes)
+
+        # Load cluster soft assignment (optional, fallback to empty array)
+        cluster_soft_path = (
+            path_to_cluster_soft / slide_id / "cluster_soft.npy"
+            if path_to_cluster_soft is not None else None
+        )
+        if cluster_soft_path is not None and cluster_soft_path.exists():
+            cluster_soft = np.load(cluster_soft_path).astype(np.float32)  # (n_spots, C)
+        else:
+            cluster_soft = np.zeros((n_spots, 0), dtype=np.float32)
+
+        # Load cell density features (optional, fallback to ones so gate=1)
+        cell_density_path = (
+            path_to_cell_density / slide_id / "cell_density.npy"
+            if path_to_cell_density is not None else None
+        )
+        if cell_density_path is not None and cell_density_path.exists():
+            cell_density = np.load(cell_density_path).astype(np.float32)  # (n_spots, 7)
+        else:
+            cell_density = np.ones((n_spots, 1), dtype=np.float32)
+
         return {
             "neighbors": neighbors,
             "features": features,
             "reads": reads,
             "gene_names": gene_names,
             "barcodes": features_barcodes,
+            "cluster_soft": cluster_soft,
+            "cell_density": cell_density,
         }
 
     @staticmethod

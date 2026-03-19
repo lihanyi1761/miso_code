@@ -1,0 +1,50 @@
+dataset:
+  _target_: miso.data.loading.DatasetSlide
+  path_to_feats: ~/project/10X_data/processed
+  path_to_counts: ~/project/10X_data/processed
+  path_to_neighbors: ~/project/10X_data/processed
+  path_to_gene_list: ~/miso/assets/100_genes.csv
+  normalization: raw_reads
+  n_tiles: 10_000
+  # Optional: set to null to disable the corresponding prior
+  path_to_cluster_soft: ~/project/10X_data/processed   # expects {slide_id}/cluster_soft.npy
+  path_to_cell_density: ~/project/10X_data/processed   # expects {slide_id}/cell_density.npy
+
+model:
+  _target_: miso.models.enhanced_mil.EnhancedLocalAttentionMIL
+  # n_clusters: set to 0 to disable cluster prior (must match cluster_soft.npy dim)
+  n_clusters: 15
+  # cell_feat_dim: set to 0 to disable cell gating (must match cell_density.npy dim)
+  cell_feat_dim: 7
+  d_proj: 128
+  emb_dim: 2048
+  depth: 1
+  d_model: 1024
+  num_heads: 64
+  device: cuda
+
+optimizer:
+  _target_: torch.optim.Adam
+  lr: 1e-3
+  weight_decay: 0.
+
+criterion:
+  _target_: miso.engine.losses.EnhancedLoss
+  w_pred: 1.0
+  w_contrast: 0.1
+  w_gate: 0.05
+  temperature: 0.07
+  gate_threshold: 0.3
+
+training:
+  n_repeats: 1
+  n_folds: 3
+  random_state: 42
+  save_dir: ~/miso/outputs/miso_10x_enhanced
+  exp_name: miso_enhanced
+  save_model: True
+
+fit_params:
+  n_epochs: 30
+  batch_size: 1
+  num_workers: 8
